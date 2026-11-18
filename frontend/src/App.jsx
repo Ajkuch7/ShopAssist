@@ -51,21 +51,25 @@ function App() {
       role: "bot",
       text: result.reply,
       timestamp: new Date(),
+      orders: result.orders || [],
+      products: result.products || [],
+      summaryCard: result.summary_card || null,
     };
     setMessages((current) =>
       isGreeting ? [botMessage] : [...current, botMessage],
     );
-    setOrders(result.orders || []);
-    setProducts(result.products || []);
-    setSummaryCard(result.summary_card || null);
+    setOrders([]);
+    setProducts([]);
+    setSummaryCard(null);
     setQuickReplies(result.quick_replies || []);
     setToolsUsed(result.tools_used || []);
     setEnded(Boolean(result.conversation_ended));
   }
 
-  async function submitMessage(text) {
-    const message = text.trim();
-    if (!message || typing || ended) return;
+  async function submitMessage(input) {
+    const button = typeof input === "string" ? null : input;
+    const message = String(button?.value || input || "").trim();
+    if (!message || typing) return;
     setMessages((current) => [
       ...current,
       { role: "customer", text: message, timestamp: new Date() },
@@ -74,7 +78,7 @@ function App() {
     setQuickReplies([]);
     setError("");
     try {
-      applyResponse(await sendMessage(sessionId, customerId, message));
+      applyResponse(await sendMessage(sessionId, customerId, message, button));
     } catch {
       setError("Support is unavailable right now, please try again.");
     } finally {

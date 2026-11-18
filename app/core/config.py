@@ -48,6 +48,18 @@ class CorsSettings(BaseModel):
     origins: list[str]
 
 
+class PaymentSettings(BaseModel):
+    """Payment simulation settings."""
+
+    simulate_failure: bool = False
+
+
+class DevSettings(BaseModel):
+    """Developer settings for local testing."""
+
+    dev_mode: bool = True
+
+
 class Settings(BaseSettings):
     """ShopAssist settings with environment overrides for YAML values."""
 
@@ -63,6 +75,8 @@ class Settings(BaseSettings):
     database: DatabaseSettings
     chroma: ChromaSettings
     cors: CorsSettings
+    payment: PaymentSettings = PaymentSettings()
+    dev: DevSettings = DevSettings()
 
     @classmethod
     def settings_customise_sources(

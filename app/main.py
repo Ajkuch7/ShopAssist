@@ -6,6 +6,7 @@ from starlette.requests import Request
 from time import perf_counter
 
 from app.api.routes import router
+from app.api.store_routes import router as store_router
 from app.core.logging import configure_logging
 from app.core.config import get_settings
 from app.core.logging import get_logger
@@ -16,6 +17,7 @@ app = FastAPI(title="ShopAssist API")
 app.add_middleware(
 	CORSMiddleware,
 	allow_origins=get_settings().cors.origins,
+	allow_origin_regex=r"https?://(localhost|127\.0\.0\.1):\d+",
 	allow_credentials=True,
 	allow_methods=["*"],
 	allow_headers=["*"],
@@ -31,3 +33,4 @@ async def log_requests(request: Request, call_next):
 
 
 app.include_router(router)
+app.include_router(store_router)

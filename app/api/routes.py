@@ -62,7 +62,17 @@ def _require_database() -> None:
 
 
 def _chat_response(result: dict[str, Any]) -> ChatResponse:
-	return ChatResponse(**result)
+	quick_replies = result.get("quick_replies") or []
+	summary = result.get("summary_card")
+	payload = dict(result)
+	payload.update(
+		buttons=result.get("buttons") or [{"label": label, "action": "quick_reply", "value": label} for label in quick_replies],
+		cards=result.get("cards") or ([summary] if summary else []),
+		focus=result.get("focus"),
+		flow_state=result.get("flow_state") or {},
+		debug=result.get("debug") or {},
+	)
+	return ChatResponse(**payload)
 
 
 @router.post("/chat", response_model=ChatResponse)
@@ -70,10 +80,13 @@ def chat(request: ChatRequest) -> ChatResponse:
 	"""Process one free-text customer turn."""
 
 	logger.info("Chat request session=%s customer=%s", request.session_id, request.customer_id)
+	message = request.message or str((request.button or {}).get("value") or "")
 	_require_ollama()
 	_require_database()
 	try:
-		return _chat_response(run_turn(request.message, request.session_id, request.customer_id, use_llm=True))
+		if request.focus and request.focus.get("order_id") and not message:
+			message = f"Order {request.focus['order_id']}"
+		return _chat_response(run_turn(message, request.session_id, request.customer_id, use_llm=True))
 	except httpx.HTTPError as error:
 		logger.exception("Ollama request failed for session %s", request.session_id)
 		raise HTTPException(status_code=503, detail="The local language model is unavailable. Start Ollama and try again.") from error
@@ -87,6 +100,8 @@ def start_chat(request: ChatStartRequest) -> ChatResponse:
 	_require_ollama()
 	_require_database()
 	reset_session(request.session_id)
+	if request.focus and request.focus.get("order_id"):
+		return _chat_response(run_turn("hello", request.session_id, request.customer_id, focus_order_id=int(request.focus["order_id"])))
 	return _chat_response(run_turn("hello", request.session_id, request.customer_id))
 
 
@@ -95,7 +110,7 @@ def customers() -> list[CustomerResponse]:
 	"""Return the synthetic demo customers."""
 
 	_require_database()
-	return [CustomerResponse(id=customer.id, name=customer.name) for customer in get_demo_customers()]
+	return [CustomerResponse(id=customer.id, name=customer.name, address=customer.address) for customer in get_demo_customers()]
 
 
 @router.post("/session/reset")

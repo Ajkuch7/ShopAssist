@@ -1,18 +1,43 @@
 import { useEffect, useRef } from "react";
 import MessageBubble from "./MessageBubble.jsx";
-function MessageList({ messages, typing }) {
+import OrderCards from "./OrderCards.jsx";
+import ProductCard from "./ProductCard.jsx";
+import SummaryCard from "./SummaryCard.jsx";
+function MessageList({ messages, typing, onSelect }) {
   const endRef = useRef(null);
-  useEffect(
-    () => endRef.current?.scrollIntoView({ behavior: "smooth" }),
-    [messages, typing],
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, typing]);
+  const lastOrdersIndex = messages.reduce(
+    (last, message, index) => (message.orders?.length ? index : last),
+    -1,
   );
   return (
     <div className="message-list">
       {messages.map((message, index) => (
-        <MessageBubble
-          key={`${message.timestamp.toISOString()}-${index}`}
-          message={message}
-        />
+        <div key={`${message.timestamp.toISOString()}-${index}`}>
+          <MessageBubble message={message} />
+          {message.orders?.length > 0 && (
+            <OrderCards
+              orders={message.orders}
+              onSelect={onSelect}
+              disabled={index !== lastOrdersIndex}
+            />
+          )}
+          {message.products?.length > 0 && (
+            <div className="recommendations">
+              {message.products.map((product, productIndex) => (
+                <ProductCard
+                  key={product.product_id || productIndex}
+                  product={product}
+                  index={productIndex}
+                  onSelect={onSelect}
+                />
+              ))}
+            </div>
+          )}
+          <SummaryCard summary={message.summaryCard} />
+        </div>
       ))}
       {typing && (
         <div className="typing">

@@ -12,7 +12,15 @@ def get_recent_orders_tool() -> list[dict[str, object]]:
 
 	def operation(context):
 		return [
-			{"order_id": order.order_id, "item_name": order.item_name, "price": order.amount, "status": order.status, "date": order.order_date.isoformat()}
+			{
+				"order_id": order.order_id,
+				"items": [{"name": order.item_name or "Order item", "quantity": 1, "price": order.amount}],
+				"total": order.amount,
+				"status": order.status,
+				"payment_status": order.payment_status,
+				"ordered_at": order.order_date.isoformat(),
+				"delivered_at": order.delivered_at.isoformat() if order.delivered_at else None,
+			}
 			for order in get_recent_orders(context.customer_id)
 		]
 

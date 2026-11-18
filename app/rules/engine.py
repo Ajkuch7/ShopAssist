@@ -47,7 +47,7 @@ def check_refund_eligibility(customer_id: int, order_id: int, reason: str) -> El
 
 		valid_reasons = {str(value).lower() for value in get_rule("valid_return_reasons")}
 		if normalized_reason not in valid_reasons:
-			return _deny("INVALID_REASON", "That return reason is not available for this request.")
+			return _deny("INVALID_REASON", "This item is not eligible for that return option.")
 
 		window_days = get_rule("return_window_days").get(order.category.lower())
 		if window_days is None or order.delivered_at is None:

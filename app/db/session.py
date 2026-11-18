@@ -25,9 +25,10 @@ def initialize_database() -> None:
 	engine = _engine()
 	inspector = inspect(engine)
 	required = {
-		"orders": {"item_name", "order_date"},
+		"orders": {"item_name", "order_date", "payment_status", "payment_method", "address", "idempotency_key"},
 		"refunds": {"method"},
-		"products": {"rating", "key_features"},
+		"products": {"rating", "key_features", "stock"},
+		"customers": {"address"},
 	}
 	if any(table in inspector.get_table_names() and missing - {column["name"] for column in inspector.get_columns(table)} for table, missing in required.items()):
 		Base.metadata.drop_all(engine)

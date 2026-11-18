@@ -9,11 +9,13 @@ from langgraph.graph import END, START, StateGraph
 
 from app.agent.guardrails import check_prompt_injection
 from app.agent.prompts import SYSTEM_PROMPT
+from app.agent.understanding import understand
 from app.core.llm import get_llm
 from app.db.queries import get_order
 from app.tools.context import SessionContext, use_session_context
 from app.tools.escalation import escalate_to_human_tool
 from app.tools.orders import get_recent_orders_tool
+from app.tools.cancellation import cancel_order_tool
 from app.tools.policy import search_policy_tool
 from app.tools.products import buy_with_credit_tool, recommend_products_tool
 from app.tools.refunds import check_refund_eligibility_tool, initiate_refund_tool
@@ -45,6 +47,11 @@ class AgentState(TypedDict, total=False):
     tools_used: list[str]
     summary_card: dict[str, Any] | None
     conversation_ended: bool
+    last_check_in_asked: bool
+    history: list[dict[str, str]]
+    failures: int
+    focus_order_id: int | None
+    understanding: dict[str, Any]
 
 
 _SESSIONS: dict[str, AgentState] = {}
@@ -74,6 +81,11 @@ def _initial_state(session_id: str, customer_id: int) -> AgentState:
         "tools_used": [],
         "summary_card": None,
         "conversation_ended": False,
+        "last_check_in_asked": False,
+        "history": [],
+        "failures": 0,
+        "focus_order_id": None,
+        "understanding": {},
     }
 
 
@@ -124,8 +136,34 @@ def _llm_hint(state: AgentState, llm: Any, labels: str) -> str:
         return ""
 
 
+def _order_item_name(order: dict[str, Any]) -> str:
+    items = order.get("items") or []
+    if items:
+        return " + ".join(str(item.get("name", "Order item")) for item in items)
+    return str(order.get("item_name") or "Order item")
+
+
+def _order_total(order: dict[str, Any]) -> float:
+    return float(order.get("total") or order.get("price") or 0.0)
+
+
 def _numbered_orders(orders: list[dict[str, Any]]) -> str:
-    return "\n".join(f"{index}. {order['item_name']} - ${order['price']:.2f} ({order['status']})" for index, order in enumerate(orders, start=1))
+    return "\n".join(f"{index}. {_order_item_name(order)} - ${_order_total(order):.2f} ({order['status']})" for index, order in enumerate(orders, start=1))
+
+
+def _focused_greeting(order: dict[str, Any]) -> tuple[str, list[str]]:
+    name = _order_item_name(order)
+    order_id = order.get("order_id", "")
+    status = str(order.get("status", "")).lower()
+    date = str(order.get("delivered_at") or order.get("ordered_at") or "")[:10]
+    date_text = f", {date}" if date else ""
+    reply = f"Hi! I see you need help with your {name} (Order #{order_id}, {status}{date_text}). What is going on with it?"
+    buttons = {
+        "processing": ["Cancel order", "Change address", "Something else"],
+        "shipped": ["Track it", "Change delivery", "Something else"],
+        "delivered": ["Return or refund", "Replace", "It is not working", "Something else"],
+    }
+    return reply, buttons.get(status, ["Something else"])
 
 
 def _parse_order(message: str, orders: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -140,7 +178,7 @@ def _parse_order(message: str, orders: list[dict[str, Any]]) -> dict[str, Any] |
         if word in text and index < len(orders):
             return orders[index]
     for order in orders:
-        if order["item_name"].lower() in text:
+        if _order_item_name(order).lower() in text:
             return order
     return None
 
@@ -156,21 +194,10 @@ def _order_from_database(message: str, customer_id: int) -> dict[str, Any] | Non
 
 
 def _parse_reason(message: str) -> str | None:
-    text = message.lower()
-    aliases = {
-        "damaged": ("damaged",),
-        "defective": ("defective", "broken", "doesn't work"),
-        "wrong_item": ("wrong item", "wrong product"),
-        "not_as_described": ("not as described", "different than described"),
-        "size_fit": ("size", "fit", "too small", "too large"),
-        "changed_mind": ("changed my mind", "change my mind", "don't want", "dont want"),
-    }
-    for reason, phrases in aliases.items():
-        if any(phrase in text for phrase in phrases):
-            return reason
-    if "other" in text:
-        return "other"
-    return None
+    result = understand(message)
+    if result.reason_code:
+        return result.reason_code
+    return "other" if "other" in message.lower() else None
 
 
 def _parse_option(message: str) -> str | None:
@@ -260,6 +287,36 @@ def _handle_crosscutting(state: AgentState, llm: Any) -> bool:
     return False
 
 
+def _classify_anything_else(state: AgentState, llm: Any) -> str:
+    if not state.get("last_check_in_asked"):
+        return "NEW_REQUEST"
+    message = state["message"]
+    text = message.strip().lower()
+    done_phrases = {"no", "nope", "that's all", "thats all", "nothing else", "no thanks", "no thank you", "bye"}
+    request_words = {"return", "refund", "cancel", "exchange", "track", "order", "buy", "size", "damaged", "broken", "help"}
+    words = re.findall(r"[a-z]+(?:'[a-z]+)?", text)
+    if len(words) <= 6:
+        if text in done_phrases and not any(word in request_words for word in words):
+            return "DONE"
+        if any(text.startswith(phrase) for phrase in done_phrases) and not any(word in request_words for word in words):
+            return "DONE"
+    if len(words) <= 2 and not any(character.isdigit() for character in message):
+        if message.strip().lower() not in {"hi", "ok", "yes", "sure"}:
+            vowels = sum(character in "aeiou" for character in text)
+            if len(message.strip()) < 12 or vowels == 0:
+                return "UNCLEAR"
+    label = _llm_hint(state, llm, "DONE, NEW_REQUEST, UNCLEAR")
+    return label.upper() if label.upper() in {"DONE", "NEW_REQUEST", "UNCLEAR"} else "NEW_REQUEST"
+
+
+def _extract_intent(message: str) -> str:
+	text = message.lower()
+	for intent, word in (("cancel", "cancel"), ("track", "track"), ("exchange", "exchange"), ("refund", "refund"), ("return", "return"), ("buy", "buy"), ("policy", "policy")):
+		if word in text:
+			return intent
+	return "other"
+
+
 def _handle(state: AgentState, llm: Any) -> AgentState:
     if _handle_crosscutting(state, llm):
         return state
@@ -268,9 +325,53 @@ def _handle(state: AgentState, llm: Any) -> AgentState:
     if step == "greet":
         orders = _tool(state, get_recent_orders_tool, {})
         state["orders"] = orders
-        state["step"] = "select_order"
-        state["reply"] = "Hello! I am happy to help. Here are your recent orders:\n" + _numbered_orders(orders) + "\nWhich order do you need help with?"
-        state["quick_replies"] = [f"Order {index}" for index in range(1, len(orders) + 1)]
+        if state.get("focus_order_id"):
+            matched = next((order for order in orders if order.get("order_id") == state["focus_order_id"]), None)
+            if matched is None:
+                matched = _order_from_database(f"order {state['focus_order_id']}", state["customer_id"])
+            if matched:
+                state["selected_order"] = matched
+                state["orders"] = []
+                state["step"] = "ask_issue"
+                state["reply"], state["quick_replies"] = _focused_greeting(matched)
+                return state
+        if message.strip().lower() not in {"hello", "hi", "hey"}:
+            matched = _parse_order(message, orders)
+            reason = _parse_reason(message)
+            if matched:
+                state["selected_order"] = matched
+                status = str(matched.get("status", "")).lower()
+                if status == "processing":
+                    state["step"] = "offer_options"
+                    state["reply"] = "This order is still processing. Would you like to cancel it, change something, or talk to a human?"
+                    state["quick_replies"] = ["Cancel order", "Change something", "Talk to human"]
+                elif status == "shipped":
+                    state["step"] = "anything_else"
+                    state["reply"] = "This order is on its way and can be returned once it is delivered. You can track it now. Is there anything else I can help you with?"
+                    state["quick_replies"] = ["Track order", "Start a return once delivered", "No"]
+                elif reason:
+                    state["reason"] = reason
+                    result = _tool(state, check_refund_eligibility_tool, {"order_id": matched["order_id"], "reason": reason})
+                    if result["decision"] == "approve":
+                        state["step"] = "offer_options"
+                        state["reply"] = "This order is eligible. Would you like a refund, an exchange, or to buy something different?"
+                        state["quick_replies"] = ["Refund", "Exchange", "Buy something different"]
+                    else:
+                        state["step"] = "anything_else"
+                        state["reply"] = result["message"] + " Is there anything else I can help you with?"
+                        state["quick_replies"] = ["Yes", "No"]
+                else:
+                    state["step"] = "ask_issue"
+                    state["reply"] = "What went wrong with this order?"
+                    state["quick_replies"] = ["Damaged", "Defective", "Wrong item", "Not as described", "Size/fit", "Changed my mind", "Other"]
+            else:
+                state["step"] = "select_order"
+                state["reply"] = "I can help with that. Which order or product should we look at?"
+                state["quick_replies"] = ["Track an order", "Return or refund", "Something else"]
+        else:
+            state["step"] = "select_order"
+            state["reply"] = "Hello! I am happy to help. What can I help you with today?"
+            state["quick_replies"] = ["Track an order", "Return or refund", "Product help"]
     elif step == "select_order":
         order = _parse_order(message, state["orders"])
         if order is None:
@@ -278,18 +379,36 @@ def _handle(state: AgentState, llm: Any) -> AgentState:
         if order is None:
             order = _parse_order(_llm_hint(state, llm, "first, second, third, fourth, fifth, or order id"), state["orders"])
         if order is None:
-            state["reply"] = "I could not match that to one of the listed orders. Which order do you need help with?"
+            state["failures"] = state.get("failures", 0) + 1
+            state["reply"] = "Which order or product should I help with?"
+            state["quick_replies"] = ["Track an order", "Return or refund", "Product help"]
         else:
             state["selected_order"] = order
-            state["step"] = "ask_issue"
-            state["reply"] = "What went wrong with this order?"
-            state["quick_replies"] = ["Damaged", "Defective", "Wrong item", "Not as described", "Size/fit", "Changed my mind", "Other"]
+            status = str(order.get("status", "")).lower()
+            if status == "processing":
+                state["step"] = "offer_options"
+                state["reply"] = "This order is still processing. Would you like to cancel it, change something, or talk to a human?"
+                state["quick_replies"] = ["Cancel order", "Change something", "Talk to human"]
+            elif status == "shipped":
+                state["step"] = "anything_else"
+                state["reply"] = "This order is on its way and cannot be cancelled. You can track it now, or start a return once it is delivered. Is there anything else I can help you with?"
+                state["quick_replies"] = ["Track order", "Start a return once delivered", "No"]
+            else:
+                state["step"] = "ask_issue"
+                state["reply"] = "What went wrong with this order?"
+                state["quick_replies"] = ["Damaged", "Defective", "Wrong item", "Not as described", "Size/fit", "Changed my mind", "Other"]
     elif step == "ask_issue":
         reason = _parse_reason(message)
         if reason is None:
             reason = _parse_reason(_llm_hint(state, llm, "damaged, defective, wrong_item, not_as_described, size_fit, changed_mind, or other"))
         if reason is None:
-            state["reply"] = "Please tell me what went wrong: damaged, defective, wrong item, not as described, size/fit, changed my mind, or other."
+            state["failures"] = state.get("failures", 0) + 1
+            if state.get("understanding", {}).get("intent") == "complaint":
+                state["reply"] = "I am sorry this has not been right. What seems wrong with this product?"
+                state["quick_replies"] = ["Doesn't fit", "Damaged or broken", "Not as described", "Changed my mind", "Something else"]
+            else:
+                state["reply"] = "What seems wrong with this product?"
+                state["quick_replies"] = ["Doesn't fit", "Damaged or broken", "Not as described", "Changed my mind", "Something else"]
         else:
             state["reason"] = reason
             result = _tool(state, check_refund_eligibility_tool, {"order_id": state["selected_order"]["order_id"], "reason": reason})
@@ -307,6 +426,18 @@ def _handle(state: AgentState, llm: Any) -> AgentState:
                 state["reply"] = result["message"] + " Would you like help with another order or a specialist?"
                 state["quick_replies"] = ["Another order", "Human", "No"]
     elif step == "offer_options":
+        if "cancel" in message.lower():
+            result = _tool(state, cancel_order_tool, {"order_id": state["selected_order"]["order_id"]})
+            state["step"] = "anything_else"
+            state["summary_card"] = result
+            if result["decision"] == "approve" and result.get("refund_id"):
+                state["reply"] = f"Your order was cancelled. Refund {result['refund_id']} is confirmed. The timeline is {result['timeline']}. Is there anything else I can help you with?"
+            elif result["decision"] == "approve":
+                state["reply"] = "Your order was cancelled. No payment was taken for this Cash on Delivery order. Is there anything else I can help you with?"
+            else:
+                state["reply"] = result["message"] + " Is there anything else I can help you with?"
+            state["quick_replies"] = ["Yes", "No"]
+            return state
         option = _parse_option(message)
         if option is None:
             option = _parse_option(_llm_hint(state, llm, "refund, exchange, or buy_different"))
@@ -396,15 +527,61 @@ def _handle(state: AgentState, llm: Any) -> AgentState:
                 state["reply"] = f"Your order {result.get('order_id', '')} is created. The difference to pay is ${result.get('pay_difference', 0):.2f}; credit left over is ${result.get('credit_leftover', 0):.2f}. Is there anything else I can help you with?"
                 state["quick_replies"] = ["Yes", "No"]
     elif step == "anything_else":
-        if any(word in message.lower() for word in ("yes", "another", "more", "sure")):
-            state["step"] = "greet"
-            state["selected_order"] = None
-            state["reply"] = "Of course. Which order do you need help with?"
-            state["quick_replies"] = []
-        else:
+        classification = _classify_anything_else(state, llm)
+        if classification == "DONE":
             state["conversation_ended"] = True
             state["reply"] = "Thanks for chatting with ShopAssist. Goodbye!"
             state["quick_replies"] = []
+            state["orders"] = []
+        elif classification == "UNCLEAR":
+            state["conversation_ended"] = False
+            state["reply"] = "Just to check, is there something else I can help you with?"
+            state["quick_replies"] = []
+            state["orders"] = []
+        else:
+            orders = _tool(state, get_recent_orders_tool, {})
+            matched = _parse_order(message, orders)
+            intent = _extract_intent(message)
+            reason = _parse_reason(message)
+            if matched:
+                state["selected_order"] = matched
+                status = str(matched.get("status", "")).lower()
+                if intent in {"cancel", "track"} or status == "processing":
+                    if status == "processing":
+                        state["step"] = "offer_options"
+                        state["reply"] = "This order is still processing. Would you like to cancel it, change something, or talk to a human?"
+                        state["quick_replies"] = ["Cancel order", "Change something", "Talk to human"]
+                    else:
+                        state["step"] = "anything_else"
+                        state["reply"] = "This order is on its way and cannot be cancelled. You can track it or start a return once it is delivered. Is there anything else I can help you with?"
+                        state["quick_replies"] = ["Track order", "Start a return once delivered", "No"]
+                elif status == "shipped":
+                    state["step"] = "anything_else"
+                    state["reply"] = "This order is on its way and can be returned once it is delivered. You can track it now. Is there anything else I can help you with?"
+                    state["quick_replies"] = ["Track order", "Start a return once delivered", "No"]
+                else:
+                    if reason:
+                        state["reason"] = reason
+                        result = _tool(state, check_refund_eligibility_tool, {"order_id": matched["order_id"], "reason": reason})
+                        if result["decision"] == "approve":
+                            state["step"] = "offer_options"
+                            state["reply"] = "This order is eligible. Would you like a refund, an exchange, or to buy something different?"
+                            state["quick_replies"] = ["Refund", "Exchange", "Buy something different"]
+                        else:
+                            state["step"] = "anything_else"
+                            state["reply"] = result["message"] + " Is there anything else I can help you with?"
+                            state["quick_replies"] = ["Yes", "No"]
+                    else:
+                        state["step"] = "ask_issue"
+                        state["reply"] = "What went wrong with this order?"
+                        state["quick_replies"] = ["Damaged", "Defective", "Wrong item", "Not as described", "Size/fit", "Changed my mind", "Other"]
+            else:
+                state["step"] = "select_order"
+                state["selected_order"] = None
+                state["reply"] = "Of course. Which order do you need help with?\n" + _numbered_orders(orders)
+                state["quick_replies"] = [f"Order {index}" for index in range(1, len(orders) + 1)]
+            state["conversation_ended"] = False
+            state["orders"] = orders
     return state
 
 
@@ -429,25 +606,45 @@ def build_graph(model_name: str | None = None, use_llm: bool = False) -> Any:
 GRAPH = build_graph()
 
 
-def run_turn(message: str, session_id: str, customer_id: int, model_name: str | None = None, use_llm: bool = False) -> dict[str, Any]:
+def run_turn(message: str, session_id: str, customer_id: int, model_name: str | None = None, use_llm: bool = False, focus_order_id: int | None = None) -> dict[str, Any]:
     """Process one message and return the complete customer-facing turn."""
 
     state = deepcopy(_SESSIONS.get(session_id) or _initial_state(session_id, customer_id))
     state["message"] = message
+    if focus_order_id is not None:
+        state["focus_order_id"] = focus_order_id
+    state["conversation_ended"] = False
+    state.setdefault("history", []).append({"role": "customer", "text": message})
     state["tools_used"] = []
     state["summary_card"] = None
+    step_before = state.get("step")
     graph = GRAPH if not use_llm and model_name is None else build_graph(model_name, use_llm=use_llm)
+    state["understanding"] = understand(
+        message,
+        focused_order=state.get("selected_order"),
+        history=state.get("history", []),
+        pending_question=state.get("step"),
+        llm=get_llm(model_name) if use_llm else None,
+    ).model_dump()
     with use_session_context(_context(state)):
         try:
             result = graph.invoke(state, config={"configurable": {"thread_id": session_id}})
         except Exception:
-            state["step"] = "anything_else"
-            state["reply"] = "I am sorry, I could not complete that request. Would you like a human specialist to help?"
-            state["quick_replies"] = ["Human", "No"]
+            import traceback
+            traceback.print_exc()
+            state["reply"] = "I can help with that. What would you like to try next?"
+            state["quick_replies"] = ["Choose an order", "Talk to a person"]
             state["summary_card"] = None
             result = state
     _SESSIONS[session_id] = result
-    return {key: result.get(key) for key in ("reply", "quick_replies", "orders", "products", "summary_card", "tools_used", "conversation_ended")}
+    result["last_check_in_asked"] = "anything else" in str(result.get("reply", "")).lower()
+    result.setdefault("history", []).append({"role": "assistant", "text": str(result.get("reply", ""))})
+    response = {key: result.get(key) for key in ("reply", "quick_replies", "orders", "products", "summary_card", "tools_used", "conversation_ended")}
+    response["orders"] = (response.get("orders") or []) if result.get("step") in {"greet", "select_order"} and not result.get("selected_order") else []
+    response["focus"] = {"order_id": result["selected_order"].get("order_id")} if result.get("selected_order") else None
+    response["flow_state"] = {"step": result.get("step"), "ended": bool(result.get("conversation_ended"))}
+    response["debug"] = {"step": result.get("step"), "failures": result.get("failures", 0)}
+    return response
 
 
 def chat_with_tools(message: str, session_id: str, customer_id: int | None = None, model_name: str | None = None) -> dict[str, Any]:

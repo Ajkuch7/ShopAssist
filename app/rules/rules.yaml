@@ -26,3 +26,5 @@ refund_days_original_payment: "3-5 business days"
 store_credit_instant: true
 auto_refund_max_usd: 500
 max_refunds_per_30_days: 3
+cancel_allowed_statuses:
+  - processing
