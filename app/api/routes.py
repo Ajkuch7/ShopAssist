@@ -86,7 +86,8 @@ def chat(request: ChatRequest) -> ChatResponse:
 	try:
 		if request.focus and request.focus.get("order_id") and not message:
 			message = f"Order {request.focus['order_id']}"
-		return _chat_response(run_turn(message, request.session_id, request.customer_id, use_llm=True))
+		focus_order_id = int(request.focus["order_id"]) if request.focus and request.focus.get("order_id") else None
+		return _chat_response(run_turn(message, request.session_id, request.customer_id, use_llm=True, focus_order_id=focus_order_id))
 	except httpx.HTTPError as error:
 		logger.exception("Ollama request failed for session %s", request.session_id)
 		raise HTTPException(status_code=503, detail="The local language model is unavailable. Start Ollama and try again.") from error

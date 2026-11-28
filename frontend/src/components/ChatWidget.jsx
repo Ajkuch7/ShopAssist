@@ -86,20 +86,26 @@ function ChatWidget({
       <QuickReplies
         replies={quickReplies}
         onSelect={onSubmit}
-        disabled={typing}
+        disabled={typing || ended}
       />
-      <form className="composer" onSubmit={submit}>
-        <input
-          disabled={typing}
-          value={draft}
-          onChange={(event) => setDraft(event.target.value)}
-          placeholder="Type a message..."
-          aria-label="Message ShopAssist"
-        />
-        <button disabled={typing || !draft.trim()} aria-label="Send message">
-          ↑
+      {ended ? (
+        <button type="button" className="start-chat-ended" onClick={onNewChat}>
+          Start new chat
         </button>
-      </form>
+      ) : (
+        <form className="composer" onSubmit={submit}>
+          <input
+            disabled={typing}
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            placeholder="Type a message..."
+            aria-label="Message ShopAssist"
+          />
+          <button disabled={typing || !draft.trim()} aria-label="Send message">
+            ↑
+          </button>
+        </form>
+      )}
     </aside>
   );
 }

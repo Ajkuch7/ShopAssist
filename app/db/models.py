@@ -87,6 +87,20 @@ class EscalationCase(Base):
 	created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
 
 
+class Feedback(Base):
+	__tablename__ = "feedback"
+
+	id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+	customer_id: Mapped[int] = mapped_column(Integer, index=True)
+	session_id: Mapped[str] = mapped_column(String(100), index=True)
+	order_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+	rating: Mapped[int] = mapped_column(Integer)
+	comment: Mapped[str] = mapped_column(Text, default="")
+	issue_type: Mapped[str] = mapped_column(String(50), default="")
+	resolved: Mapped[bool] = mapped_column(Boolean, default=False)
+	created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
 class AuditLog(Base):
 	__tablename__ = "audit_logs"
 

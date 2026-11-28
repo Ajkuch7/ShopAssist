@@ -55,7 +55,7 @@ SCENARIOS: tuple[Scenario, ...] = (
     Scenario("go back", ("hello", "second", "defective", "go back", "changed my mind"), "approved", ("get_recent_orders", "check_refund_eligibility")),
     Scenario("angry customer", ("hello", "I am angry", "this is terrible", "I am frustrated",), "escalated", ("get_recent_orders", "escalate_to_human")),
     Scenario("unclear answer", ("hello", "maybe"), "clarify", ("get_recent_orders",)),
-    Scenario("no, nothing else closing", ("hello", "second", "defective", "refund", "original payment", "no, nothing else"), "closed", ("get_recent_orders", "check_refund_eligibility", "initiate_refund")),
+    Scenario("no, nothing else closing", ("hello", "second", "defective", "refund", "original payment", "no, nothing else", "5"), "closed", ("get_recent_orders", "check_refund_eligibility", "initiate_refund")),
     Scenario("wrong item refund", ("hello", "second", "wrong item", "refund", "original payment"), "approved", ("get_recent_orders", "check_refund_eligibility", "initiate_refund")),
     Scenario("warranty policy then continue", ("hello", "second", "what went wrong?", "what is the warranty policy?", "defective"), "approved", ("get_recent_orders", "search_policy", "check_refund_eligibility")),
     Scenario("invalid reason", ("hello", "second", "other"), "denied", ("get_recent_orders", "check_refund_eligibility")),

@@ -2,7 +2,7 @@ models:
   chat: qwen2.5:7b
   chat_secondary: llama3.2:3b
   embedding: nomic-embed-text
-  temperature: 0.0
+  temperature: 0.2
 ollama:
   base_url: http://localhost:11434
 database:

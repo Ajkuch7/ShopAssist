@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 
-from app.db.models import Cart, CartItem, Customer, Order, OrderItem, Product, Refund
+from app.db.models import Cart, CartItem, Customer, Feedback, Order, OrderItem, Product, Refund
 from app.db.session import initialize_database, session_scope
 
 
@@ -53,6 +53,7 @@ def seed_database() -> None:
 		session.query(Customer).delete()
 		session.query(Cart).delete()
 		session.query(CartItem).delete()
+		session.query(Feedback).delete()
 		session.add_all(orders + products + customers)
 		for order in orders:
 			product = product_by_category.get(order.category)

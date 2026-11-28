@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, select
 
-from app.db.models import AuditLog, Customer, EscalationCase, Order, Product, Refund, ReturnRequest
+from app.db.models import AuditLog, Customer, EscalationCase, Feedback, Order, Product, Refund, ReturnRequest
 from app.db.session import session_scope
 
 
@@ -67,6 +67,14 @@ def add_escalation(customer_id: int, summary: str) -> EscalationCase:
 		session.add(case)
 		session.flush()
 		return case
+
+
+def add_feedback(customer_id: int, session_id: str, order_id: int | None, rating: int, comment: str = "", issue_type: str = "", resolved: bool = False) -> Feedback:
+	with session_scope() as session:
+		feedback = Feedback(customer_id=customer_id, session_id=session_id, order_id=order_id, rating=rating, comment=comment, issue_type=issue_type, resolved=resolved)
+		session.add(feedback)
+		session.flush()
+		return feedback
 
 
 def add_audit_log(session_id: str, customer_id: int, tool_name: str, input_text: str, output_text: str, rule_code: str | None = None) -> None:

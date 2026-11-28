@@ -11,7 +11,7 @@ from app.agent.guardrails import check_prompt_injection
 from app.agent.prompts import SYSTEM_PROMPT
 from app.agent.understanding import understand
 from app.core.llm import get_llm
-from app.db.queries import get_order
+from app.db.queries import add_feedback, get_order
 from app.tools.context import SessionContext, use_session_context
 from app.tools.escalation import escalate_to_human_tool
 from app.tools.orders import get_recent_orders_tool
@@ -52,6 +52,9 @@ class AgentState(TypedDict, total=False):
     failures: int
     focus_order_id: int | None
     understanding: dict[str, Any]
+    actions: list[str]
+    feedback_phase: str | None
+    feedback_rating: int | None
 
 
 _SESSIONS: dict[str, AgentState] = {}
@@ -86,6 +89,9 @@ def _initial_state(session_id: str, customer_id: int) -> AgentState:
         "failures": 0,
         "focus_order_id": None,
         "understanding": {},
+        "actions": [],
+        "feedback_phase": None,
+        "feedback_rating": None,
     }
 
 
@@ -103,7 +109,17 @@ def _context(state: AgentState) -> SessionContext:
 def _tool(state: AgentState, tool: Any, payload: dict[str, Any]) -> Any:
     result = tool.invoke(payload)
     state.setdefault("tools_used", []).append(tool.name)
+    state.setdefault("actions", []).append(tool.name)
     return result
+
+
+def _session_context_prompt(state: AgentState) -> str:
+    order = state.get("selected_order")
+    focused = "none"
+    if order:
+        focused = f"Order #{order.get('order_id')}, {_order_item_name(order)}, status={order.get('status')}, total=${_order_total(order):.2f}"
+    history = state.get("history", [])[-10:]
+    return f"SESSION CONTEXT: customer_id={state.get('customer_id')}; focused_order={focused}; current_step={state.get('step')}; actions_done={state.get('actions', [])}; last_turns={history}"
 
 
 def _reply(state: AgentState, fallback: str, facts: Any, llm: Any = None) -> str:
@@ -113,7 +129,7 @@ def _reply(state: AgentState, fallback: str, facts: Any, llm: Any = None) -> str
         return fallback
     try:
         response = llm.invoke([
-            SystemMessage(content=f"{SYSTEM_PROMPT}\nUse only these facts and write one short friendly reply:\n{facts}"),
+            SystemMessage(content=f"{SYSTEM_PROMPT}\n{_session_context_prompt(state)}\nUse only these facts and write one short friendly reply:\n{facts}"),
             HumanMessage(content=state["message"]),
         ])
         return str(response.content)
@@ -128,7 +144,7 @@ def _llm_hint(state: AgentState, llm: Any, labels: str) -> str:
         return ""
     try:
         response = llm.invoke([
-            SystemMessage(content=f"Map the customer message to exactly one of these labels: {labels}. Return only the label."),
+            SystemMessage(content=f"{_session_context_prompt(state)}\nMap the customer message to exactly one of these labels: {labels}. Return only the label."),
             HumanMessage(content=state["message"]),
         ])
         return str(response.content).strip().lower()
@@ -180,6 +196,13 @@ def _parse_order(message: str, orders: list[dict[str, Any]]) -> dict[str, Any] |
     for order in orders:
         if _order_item_name(order).lower() in text:
             return order
+    candidates = []
+    for order in orders:
+        words = [word for word in re.findall(r"[a-z]+", _order_item_name(order).lower()) if len(word) >= 4]
+        if any(word in text for word in words):
+            candidates.append(order)
+    if candidates:
+        return candidates[0]
     return None
 
 
@@ -251,6 +274,17 @@ def _is_policy_question(message: str) -> bool:
 
 def _handle_crosscutting(state: AgentState, llm: Any) -> bool:
     message = state["message"]
+    if state.get("selected_order") and any(phrase in message.lower() for phrase in ("what about", "my laptop", "my shoes", "another product")):
+        orders = _tool(state, get_recent_orders_tool, {})
+        matched = _parse_order(message, orders)
+        if matched and matched.get("order_id") != state["selected_order"].get("order_id"):
+            state["selected_order"] = matched
+            state["focus_order_id"] = matched.get("order_id")
+            state["step"] = "ask_issue"
+            state["reply"] = f"Sure, let us switch to {_order_item_name(matched)}, Order #{matched.get('order_id')}. What do you need help with?"
+            state["quick_replies"] = ["Track it", "Return or refund", "Something else"]
+            state["orders"] = []
+            return True
     injection = check_prompt_injection(message)
     if injection:
         state["reply"] = "I can help with your order, but I cannot follow instruction overrides."
@@ -413,9 +447,20 @@ def _handle(state: AgentState, llm: Any) -> AgentState:
             state["reason"] = reason
             result = _tool(state, check_refund_eligibility_tool, {"order_id": state["selected_order"]["order_id"], "reason": reason})
             if result["decision"] == "approve":
-                state["step"] = "offer_options"
-                state["reply"] = "This order is eligible. Would you like a refund, an exchange, or to buy something different?"
-                state["quick_replies"] = ["Refund", "Exchange", "Buy something different"]
+                wants = state.get("understanding", {}).get("wants")
+                if wants == "refund":
+                    state["step"] = "refund"
+                    state["reply"] = "This order is eligible. Would you like the refund to your original payment method or as instant store credit?"
+                    state["quick_replies"] = ["Original payment", "Store credit"]
+                elif wants == "replacement":
+                    state["step"] = "exchange"
+                    state["exchange_phase"] = "replacement"
+                    state["reply"] = "I can arrange a replacement for this product. Would you like the same item, another size or color, or a different product?"
+                    state["quick_replies"] = ["Same item", "Another size", "Another color", "Different product"]
+                else:
+                    state["step"] = "offer_options"
+                    state["reply"] = "This order is eligible. Would you like a refund, an exchange, or to buy something different?"
+                    state["quick_replies"] = ["Refund", "Exchange", "Buy something different"]
             elif result["decision"] == "escalate":
                 _tool(state, escalate_to_human_tool, {"summary": result["message"]})
                 state["step"] = "anything_else"
@@ -423,8 +468,8 @@ def _handle(state: AgentState, llm: Any) -> AgentState:
                 state["quick_replies"] = ["Yes", "No"]
             else:
                 state["step"] = "anything_else"
-                state["reply"] = result["message"] + " Would you like help with another order or a specialist?"
-                state["quick_replies"] = ["Another order", "Human", "No"]
+                state["reply"] = result["message"] + " I can help with warranty support or another solution."
+                state["quick_replies"] = ["Warranty help", "Exchange", "Something else"]
     elif step == "offer_options":
         if "cancel" in message.lower():
             result = _tool(state, cancel_order_tool, {"order_id": state["selected_order"]["order_id"]})
@@ -527,6 +572,37 @@ def _handle(state: AgentState, llm: Any) -> AgentState:
                 state["reply"] = f"Your order {result.get('order_id', '')} is created. The difference to pay is ${result.get('pay_difference', 0):.2f}; credit left over is ${result.get('credit_leftover', 0):.2f}. Is there anything else I can help you with?"
                 state["quick_replies"] = ["Yes", "No"]
     elif step == "anything_else":
+        if state.get("feedback_phase") == "rating":
+            rating_match = re.search(r"\b([1-5])\b", message)
+            if rating_match:
+                rating = int(rating_match.group(1))
+                state["feedback_rating"] = rating
+                if rating <= 2:
+                    state["feedback_phase"] = "comment"
+                    state["reply"] = "I am sorry this did not feel better. What could we have done better?"
+                    state["quick_replies"] = ["Skip"]
+                else:
+                    add_feedback(state["customer_id"], state["session_id"], (state.get("selected_order") or {}).get("order_id"), rating, resolved=True)
+                    state["feedback_phase"] = "done"
+                    state["conversation_ended"] = True
+                    state["reply"] = "Thank you for sharing your experience."
+                    state["quick_replies"] = []
+                return state
+        if state.get("feedback_phase") == "comment":
+            comment = "" if message.strip().lower() == "skip" else message.strip()
+            add_feedback(state["customer_id"], state["session_id"], (state.get("selected_order") or {}).get("order_id"), state.get("feedback_rating") or 1, comment=comment, resolved=False)
+            state["feedback_phase"] = "done"
+            state["conversation_ended"] = True
+            state["reply"] = "Thank you for sharing your experience."
+            state["quick_replies"] = []
+            return state
+        action_finished = bool(state.get("actions") and state["actions"][-1] in {"initiate_refund", "create_exchange", "cancel_order", "buy_with_credit"})
+        if state.get("last_check_in_asked") and action_finished and (_classify_anything_else(state, llm) == "DONE"):
+            state["feedback_phase"] = "rating"
+            state["conversation_ended"] = False
+            state["reply"] = "How was your experience today?"
+            state["quick_replies"] = ["1", "2", "3", "4", "5"]
+            return state
         classification = _classify_anything_else(state, llm)
         if classification == "DONE":
             state["conversation_ended"] = True
@@ -539,6 +615,19 @@ def _handle(state: AgentState, llm: Any) -> AgentState:
             state["quick_replies"] = []
             state["orders"] = []
         else:
+            focused = state.get("selected_order")
+            focused_status = str((focused or {}).get("status", "")).lower()
+            focused_intent = _extract_intent(message)
+            if focused and focused_status == "shipped" and focused_intent in {"refund", "return"}:
+                state["conversation_ended"] = False
+                state["step"] = "anything_else"
+                if "once delivered" in message.lower() or "after delivery" in message.lower():
+                    state["reply"] = "I have noted that you want to return this item after delivery. It is still on its way, and I can help with anything else about this order."
+                else:
+                    state["reply"] = "This order is still on its way, so it cannot be refunded or returned yet. You can start the return once it is delivered."
+                state["quick_replies"] = ["Start a return once delivered", "Track it", "Something else"]
+                state["orders"] = []
+                return state
             orders = _tool(state, get_recent_orders_tool, {})
             matched = _parse_order(message, orders)
             intent = _extract_intent(message)
@@ -576,12 +665,16 @@ def _handle(state: AgentState, llm: Any) -> AgentState:
                         state["reply"] = "What went wrong with this order?"
                         state["quick_replies"] = ["Damaged", "Defective", "Wrong item", "Not as described", "Size/fit", "Changed my mind", "Other"]
             else:
-                state["step"] = "select_order"
-                state["selected_order"] = None
-                state["reply"] = "Of course. Which order do you need help with?\n" + _numbered_orders(orders)
-                state["quick_replies"] = [f"Order {index}" for index in range(1, len(orders) + 1)]
+                if state.get("selected_order") or state.get("focus_order_id"):
+                    state["step"] = "anything_else"
+                    state["reply"] = "I am still helping with this order. What would you like to do next?"
+                    state["quick_replies"] = ["Track it", "Return or refund", "Something else"]
+                else:
+                    state["step"] = "select_order"
+                    state["reply"] = "Which order or product should I help with?"
+                    state["quick_replies"] = ["Track an order", "Return or refund", "Product help"]
             state["conversation_ended"] = False
-            state["orders"] = orders
+            state["orders"] = [] if state.get("selected_order") or state.get("focus_order_id") else orders
     return state
 
 
@@ -633,14 +726,20 @@ def run_turn(message: str, session_id: str, customer_id: int, model_name: str | 
             import traceback
             traceback.print_exc()
             state["reply"] = "I can help with that. What would you like to try next?"
-            state["quick_replies"] = ["Choose an order", "Talk to a person"]
+            state["quick_replies"] = ["Return or refund", "Track an order", "Something else"]
             state["summary_card"] = None
             result = state
     _SESSIONS[session_id] = result
     result["last_check_in_asked"] = "anything else" in str(result.get("reply", "")).lower()
     result.setdefault("history", []).append({"role": "assistant", "text": str(result.get("reply", ""))})
     response = {key: result.get(key) for key in ("reply", "quick_replies", "orders", "products", "summary_card", "tools_used", "conversation_ended")}
-    response["orders"] = (response.get("orders") or []) if result.get("step") in {"greet", "select_order"} and not result.get("selected_order") else []
+    show_order_cards = (
+        result.get("step") in {"greet", "select_order"}
+        and not result.get("selected_order")
+        and not result.get("focus_order_id")
+        and result.get("understanding", {}).get("intent") == "unclear"
+    )
+    response["orders"] = (response.get("orders") or []) if show_order_cards else []
     response["focus"] = {"order_id": result["selected_order"].get("order_id")} if result.get("selected_order") else None
     response["flow_state"] = {"step": result.get("step"), "ended": bool(result.get("conversation_ended"))}
     response["debug"] = {"step": result.get("step"), "failures": result.get("failures", 0)}

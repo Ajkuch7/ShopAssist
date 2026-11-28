@@ -58,7 +58,8 @@ def test_not_eligible_branch() -> None:
 
 def test_anything_else_loop() -> None:
     turns = chat("flow-loop", "hello", "second", "defective", "refund", "store credit", "yes", "second", "defective")
-    assert turns[5]["reply"].startswith("Of course")
+    assert "which order" not in turns[5]["reply"].lower()
+    assert not turns[5]["orders"]
     assert turns[-1]["reply"]
 
 
