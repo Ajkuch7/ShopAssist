@@ -131,3 +131,25 @@ shopassist/
 ## Runtime Errors
 
 The API returns a friendly `503` when Ollama is down, the configured model is missing, or the synthetic database is empty. The response includes the corrective command where possible, and dependency status is visible at `/health`.
+
+## Quick Start (Windows)
+
+Clone the repository, then run this single command from the project folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\run_all.ps1
+```
+
+The launcher automatically creates the Python virtual environment, installs Python and frontend dependencies, creates `.env` files, seeds the database, prepares RAG data, starts Ollama model setup when Ollama is available, and launches both servers.
+
+Open:
+
+- Storefront: http://127.0.0.1:5173
+- API: http://127.0.0.1:8000
+- Health: http://127.0.0.1:8000/health
+
+Prerequisites:
+
+- Python 3.12
+- Node.js/npm
+- Ollama (required for chat and RAG)
