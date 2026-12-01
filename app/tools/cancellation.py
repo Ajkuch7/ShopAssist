@@ -32,10 +32,12 @@ def cancel_order_tool(order_id: int) -> dict:
 			if order.payment_status == "pay_on_delivery":
 				result = {"decision": "approve", "rule_code": "ORDER_CANCELLED_COD", "message": "Your processing order was cancelled. No payment was taken for this Cash on Delivery order.", "refund_id": None, "timeline": None}
 			else:
-				refund = Refund(order_id=order_id, customer_id=context.customer_id, amount=order.amount, method="original_payment", created_at=datetime.now(timezone.utc).replace(tzinfo=None))
+				refund_method = order.payment_method if order.payment_method in {"card", "upi"} else "cash" if order.payment_method == "cod" else "original_payment"
+				refund = Refund(order_id=order_id, customer_id=context.customer_id, amount=order.amount, method=refund_method, created_at=datetime.now(timezone.utc).replace(tzinfo=None))
 				order.refunded = True
 				session.add(refund)
 				session.flush()
-				result = {"decision": "approve", "rule_code": "ORDER_CANCELLED", "message": "Your processing order was cancelled.", "refund_id": refund.id, "timeline": "3-5 business days"}
+				timeline = "3-5 business days" if refund_method in {"card", "upi", "original_payment"} else None
+				result = {"decision": "approve", "rule_code": "ORDER_CANCELLED", "message": "Your processing order was cancelled.", "refund_id": refund.id, "amount": refund.amount, "method": refund_method, "timeline": timeline}
 			return result
 	return run_audited("cancel_order", {"order_id": order_id}, operation)

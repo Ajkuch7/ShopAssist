@@ -143,7 +143,7 @@ def checkout(customer_id: int, address: str, payment_method: str, idempotency_ke
 
 def order_detail(session, order: Order) -> dict:
 	items = session.scalars(select(OrderItem).where(OrderItem.order_id == order.order_id).order_by(OrderItem.id)).all()
-	return {"order_id": order.order_id, "items": [{"product_id": line.product_id, "name": line.name or "Order item", "price": float(line.price or 0), "quantity": max(int(line.quantity or 1), 1)} for line in items], "total": float(order.amount or 0), "status": order.status or "processing", "payment_status": order.payment_status or "paid", "ordered_at": order.order_date.isoformat() if order.order_date else None, "delivered_at": order.delivered_at.isoformat() if order.delivered_at else None, "estimated_delivery_date": (order.order_date + timedelta(days=5)).date().isoformat() if order.order_date else None, "address": order.address or ""}
+	return {"order_id": order.order_id, "items": [{"product_id": line.product_id, "name": line.name or "Order item", "price": float(line.price or 0), "quantity": max(int(line.quantity or 1), 1)} for line in items], "total": float(order.amount or 0), "status": order.status or "processing", "payment_status": order.payment_status or "paid", "ordered_at": order.order_date.isoformat() if order.order_date else None, "delivered_at": order.delivered_at.isoformat() if order.delivered_at else None, "estimated_delivery_date": (order.order_date + timedelta(days=3)).date().isoformat() if order.order_date else None, "address": order.address or ""}
 
 
 def list_orders(customer_id: int) -> list[dict]:

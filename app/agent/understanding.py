@@ -65,6 +65,22 @@ def _understand_fast(message: str) -> Understanding:
     text = " ".join(message.strip().lower().split())
     if not text:
         return Understanding(summary="The customer sent an empty message.")
+    if any(phrase in text for phrase in (
+        "change address", "change my address", "change the address",
+        "change delivery", "change my delivery address", "update address",
+        "update my address", "update the address", "different address",
+        "new delivery address",
+    )):
+        return Understanding(intent="change_address", summary="The customer wants to update a delivery address.", confidence=0.95)
+    if any(phrase in text for phrase in (
+        "track", "tracking", "where is my order", "where's my order",
+        "delivery come", "delivery will come", "delivery arrive", "delivery date", "delivery status",
+        "order status", "expected delivery", "when will my order", "when will my delivery", "when my delivery",
+        "when will it arrive", "when will it come", "when is my delivery", "eta",
+    )):
+        return Understanding(intent="track", summary="The customer is asking about order delivery or tracking.", confidence=0.95)
+    if text in {"cancel", "cancel it"} or any(phrase in text for phrase in ("cancel order", "cancel my order", "cancel this order")):
+        return Understanding(intent="cancel", summary="The customer wants to cancel an order.", confidence=0.95)
     reason = _fuzzy_reason(text)
     wants = None
     if any(word in text for word in ("refund", "money back", "wapas")):
@@ -88,6 +104,8 @@ def _understand_fast(message: str) -> Understanding:
         return Understanding(intent="complaint", mood="upset", summary="The customer is unhappy with the product.", confidence=0.9)
     if wants:
         return Understanding(intent="return", wants=wants, summary="The customer wants to resolve an order issue.", confidence=0.8)
+    if any(word in text for word in ("payment", "paid", "card", "upi", "cash on delivery", "cod")):
+        return Understanding(intent="payment", summary="The customer is asking about payment.", confidence=0.8)
     if any(word in text for word in ("warranty", "battery", "price", "delivery", "arrive", "size")):
         return Understanding(intent="product_question", summary="The customer has a question about the product or order.", confidence=0.8)
     return Understanding(summary="The customer's request is unclear.")

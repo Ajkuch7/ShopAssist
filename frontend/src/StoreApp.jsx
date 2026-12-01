@@ -18,6 +18,7 @@ import {
   useParams,
 } from "react-router-dom";
 import ChatWidget from "./components/ChatWidget.jsx";
+import { productImageForCategory } from "./productImages.js";
 import {
   addToCart,
   advanceOrder,
@@ -162,6 +163,11 @@ function Home() {
           {items.map((p) => (
             <article className="catalog-card" key={p.product_id}>
               <Link className="catalog-image" to={`/products/${p.product_id}`}>
+                <img
+                  src={productImageForCategory(p.category)}
+                  alt={p.name}
+                  loading="lazy"
+                />
                 <span>{String(p.product_id).padStart(2, "0")}</span>
               </Link>
               <div className="catalog-meta">
@@ -228,25 +234,29 @@ function ProductDetail() {
         ← Back to shop
       </Link>
       <State loading={loading} error={error} empty={!p}>
-        <div className="detail-layout">
-          <div className="detail-image">{p.name}</div>
-          <div>
-            <p className="eyebrow">{p.category}</p>
-            <h2>{p.name}</h2>
-            <p>{p.description}</p>
-            <strong className="detail-price">${p.price}</strong>
-            <p>
-              ★ {p.rating} · {p.stock} in stock
-            </p>
-            <button
-              className="primary-button"
-              disabled={!p.stock}
-              onClick={add}
-            >
-              {p.stock ? "Add to cart" : "Out of stock"}
-            </button>
+        {p && (
+          <div className="detail-layout">
+            <div className="detail-image">
+              <img src={productImageForCategory(p.category)} alt={p.name} />
+            </div>
+            <div>
+              <p className="eyebrow">{p.category}</p>
+              <h2>{p.name}</h2>
+              <p>{p.description}</p>
+              <strong className="detail-price">${p.price}</strong>
+              <p>
+                ★ {p.rating} · {p.stock} in stock
+              </p>
+              <button
+                className="primary-button"
+                disabled={!p.stock}
+                onClick={add}
+              >
+                {p.stock ? "Add to cart" : "Out of stock"}
+              </button>
+            </div>
           </div>
-        </div>
+        )}
       </State>
     </main>
   );

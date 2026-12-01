@@ -4,7 +4,7 @@ from dataclasses import asdict
 
 from langchain_core.tools import tool
 
-from app.db.queries import create_refund
+from app.db.queries import create_refund, get_order
 from app.rules.engine import check_refund_eligibility
 from app.rules.loader import get_rule
 from app.tools.common import run_audited
@@ -33,8 +33,13 @@ def initiate_refund_tool(order_id: int, method: str) -> dict[str, object]:
 		approval = context.approved_eligibility.get(order_id)
 		if approval is None or approval[0].decision != "approve":
 			return {"decision": "deny", "message": "Please check refund eligibility for this order first."}
+		order = get_order(context.customer_id, order_id)
+		if order is None:
+			return {"decision": "deny", "message": "I could not find that order for this customer."}
+		if order.payment_status == "pay_on_delivery":
+			return {"decision": "deny", "message": "No payment was taken for this Cash on Delivery order, so there is no payment to refund."}
 		refund = create_refund(context.customer_id, order_id, method)
-		timeline = "instant" if method == "store_credit" and get_rule("store_credit_instant") else get_rule("refund_days_original_payment")
-		return {"decision": "approve", "refund_id": refund.id, "amount": refund.amount, "method": method, "timeline": timeline}
+		timeline = "instant" if method == "store_credit" and get_rule("store_credit_instant") else get_rule("refund_days_original_payment") if refund.method in {"card", "upi", "original_payment"} else None
+		return {"decision": "approve", "refund_id": refund.id, "amount": refund.amount, "method": refund.method, "timeline": timeline}
 
 	return run_audited("initiate_refund", {"order_id": order_id, "method": method}, operation)

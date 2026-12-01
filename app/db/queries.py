@@ -23,12 +23,54 @@ def get_order(customer_id: int, order_id: int) -> Order | None:
 		return session.scalar(select(Order).where(Order.order_id == order_id, Order.customer_id == customer_id))
 
 
+def get_delivery_address(customer_id: int, order_id: int) -> dict[str, object] | None:
+	with session_scope() as session:
+		order = session.scalar(select(Order).where(Order.order_id == order_id, Order.customer_id == customer_id))
+		customer = session.get(Customer, customer_id)
+		if order is None or customer is None:
+			return None
+		return {
+			"order_id": order.order_id,
+			"item_name": order.item_name,
+			"status": order.status,
+			"address": order.address or customer.address,
+		}
+
+
+def update_delivery_address(customer_id: int, order_id: int, address: str) -> dict[str, object]:
+	updated_address = address.strip()
+	if not updated_address or len(updated_address) > 500:
+		return {"decision": "deny", "message": "Please provide a delivery address between 1 and 500 characters."}
+	with session_scope() as session:
+		order = session.scalar(select(Order).where(Order.order_id == order_id, Order.customer_id == customer_id))
+		if order is None:
+			return {"decision": "deny", "message": "I could not find that order for this customer."}
+		if order.status.lower() not in {"processing", "shipped"}:
+			return {"decision": "deny", "message": f"The address for this {order.status} order can no longer be changed."}
+		customer = session.get(Customer, customer_id)
+		if customer is None:
+			return {"decision": "deny", "message": "I could not find this customer account."}
+		order.address = updated_address
+		customer.address = updated_address
+		session.flush()
+		return {
+			"decision": "approve",
+			"order_id": order.order_id,
+			"item_name": order.item_name,
+			"status": order.status,
+			"address": updated_address,
+		}
+
+
 def create_refund(customer_id: int, order_id: int, method: str) -> Refund:
 	with session_scope() as session:
 		order = session.scalar(select(Order).where(Order.order_id == order_id, Order.customer_id == customer_id))
 		if order is None:
 			raise ValueError("Order not found")
-		refund = Refund(order_id=order_id, customer_id=customer_id, amount=order.amount, method=method, created_at=datetime.now(timezone.utc).replace(tzinfo=None))
+		refund_method = method
+		if method == "original_payment":
+			refund_method = order.payment_method if order.payment_method in {"card", "upi"} else "cash" if order.payment_method == "cod" else method
+		refund = Refund(order_id=order_id, customer_id=customer_id, amount=order.amount, method=refund_method, created_at=datetime.now(timezone.utc).replace(tzinfo=None))
 		order.refunded = True
 		session.add(refund)
 		session.flush()

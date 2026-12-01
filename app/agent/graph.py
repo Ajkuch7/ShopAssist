@@ -2,6 +2,7 @@
 
 import re
 from copy import deepcopy
+from datetime import datetime, timedelta
 from typing import Any, TypedDict
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -12,6 +13,7 @@ from app.agent.prompts import SYSTEM_PROMPT
 from app.agent.understanding import understand
 from app.core.llm import get_llm
 from app.db.queries import add_feedback, get_order
+from app.tools.address import change_delivery_address_tool, get_delivery_address_tool
 from app.tools.context import SessionContext, use_session_context
 from app.tools.escalation import escalate_to_human_tool
 from app.tools.orders import get_recent_orders_tool
@@ -55,6 +57,8 @@ class AgentState(TypedDict, total=False):
     actions: list[str]
     feedback_phase: str | None
     feedback_rating: int | None
+    address_change_pending: bool
+    previous_address: str | None
 
 
 _SESSIONS: dict[str, AgentState] = {}
@@ -92,6 +96,8 @@ def _initial_state(session_id: str, customer_id: int) -> AgentState:
         "actions": [],
         "feedback_phase": None,
         "feedback_rating": None,
+        "address_change_pending": False,
+        "previous_address": None,
     }
 
 
@@ -213,7 +219,19 @@ def _order_from_database(message: str, customer_id: int) -> dict[str, Any] | Non
     order = get_order(customer_id, int(match.group(1)))
     if order is None:
         return None
-    return {"order_id": order.order_id, "item_name": order.item_name, "price": order.amount, "status": order.status, "date": order.order_date.isoformat()}
+    return {
+        "order_id": order.order_id,
+        "item_name": order.item_name,
+        "price": order.amount,
+        "status": order.status,
+        "payment_status": order.payment_status,
+        "payment_method": order.payment_method,
+        "address": order.address,
+        "date": order.order_date.isoformat(),
+        "ordered_at": order.order_date.isoformat(),
+        "delivered_at": order.delivered_at.isoformat() if order.delivered_at else None,
+        "estimated_delivery_date": (order.order_date + timedelta(days=3)).date().isoformat(),
+    }
 
 
 def _parse_reason(message: str) -> str | None:
@@ -272,9 +290,206 @@ def _is_policy_question(message: str) -> bool:
     return any(word in text for word in ("policy", "return window", "warranty", "shipping", "how long"))
 
 
+def _is_question(message: str, intent: str | None = None) -> bool:
+    text = message.strip().lower()
+    starts_like_question = text.startswith((
+        "what ", "what's ", "whats ", "where ", "when ", "why ", "how ",
+        "can ", "could ", "would ", "will ", "is ", "are ", "do ", "does ",
+        "did ", "which ", "who ", "show me ",
+    ))
+    question_intents = {"account_info", "greeting", "payment", "product_question", "track", "warranty"}
+    return "?" in message or starts_like_question or intent in question_intents
+
+
+_ADDRESS_PREFIX = re.compile(
+    r"^(?:(?:my\s+)?(?:(?:new|updated|delivery)\s+)?address(?:\s+is)?|"
+    r"(?:i|we)\s+(?:moved\s+to|live\s+at)|(?:(?:can|could)\s+you\s+)?(?:send|ship|deliver)(?:\s+it)?\s+to|"
+    r"(?:(?:can|could)\s+you\s+)?change(?:\s+my)?(?:\s+delivery)?\s+address(?:\s+to|\s+is)?)\s*[:,-]?\s*",
+    re.IGNORECASE,
+)
+_ADDRESS_SUFFIX = re.compile(
+    r"\b(?:street|st|avenue|ave|road|rd|lane|ln|drive|dr|boulevard|blvd|"
+    r"court|ct|circle|cir|way|highway|hwy|suite|apt|apartment|unit|po box)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_new_address(message: str) -> str | None:
+    text = message.strip()
+    prefix = _ADDRESS_PREFIX.match(text)
+    if prefix:
+        text = text[prefix.end():]
+    elif _is_question(message):
+        return None
+    address = re.sub(r"\s+", " ", text).strip(" \t\r\n,;:.?!")
+    if not 8 <= len(address) <= 500 or len(address.split()) < 2:
+        return None
+    starts_with_street_number = re.match(r"^\d+[a-z]?(?:-\d+)?\s+\S+", address, re.IGNORECASE)
+    if not prefix and not starts_with_street_number and not _ADDRESS_SUFFIX.search(address):
+        return None
+    return address
+
+
+def _is_change_address_request(state: AgentState) -> bool:
+    message = state["message"]
+    text = " ".join(message.lower().split())
+    intent = state.get("understanding", {}).get("intent")
+    phrases = (
+        "change address", "change my address", "change the address",
+        "change delivery", "change my delivery address", "update address",
+        "update my address", "update the address", "different address",
+        "new delivery address",
+    )
+    return not _is_question(message, intent) and (
+        intent == "change_address" or any(phrase in text for phrase in phrases)
+    )
+
+
+def _address_flow_reminder(state: AgentState) -> str:
+    if state.get("step") == "select_order":
+        return "Choose the order whose delivery address you want to update."
+    return "When you're ready, send the full updated delivery address."
+
+
+def _request_address_for_order(state: AgentState, order: dict[str, Any]) -> AgentState:
+    state["selected_order"] = order
+    state["focus_order_id"] = int(order["order_id"])
+    details = _tool(state, get_delivery_address_tool, {"order_id": int(order["order_id"])})
+    if details.get("decision") != "approve":
+        state["step"] = "anything_else"
+        state["address_change_pending"] = False
+        state["reply"] = details["message"]
+        state["quick_replies"] = ["Yes", "No"]
+        return state
+    if str(details["status"]).lower() not in {"processing", "shipped"}:
+        state["selected_order"] = None
+        state["focus_order_id"] = None
+        state["step"] = "select_order"
+        state["address_change_pending"] = True
+        state["orders"] = state.get("orders") or _tool(state, get_recent_orders_tool, {})
+        state["reply"] = (
+            f"Order #{details['order_id']} is already {details['status']}, so I can't change its delivery address. "
+            "Please choose an order that is still processing or shipped."
+        )
+        state["quick_replies"] = ["Cancel address change"]
+        return state
+    state["step"] = "change_address"
+    state["address_change_pending"] = True
+    state["previous_address"] = str(details.get("address") or "")
+    state["orders"] = []
+    if state["previous_address"]:
+        state["reply"] = (
+            f"The current delivery address for {details['item_name']} (Order #{details['order_id']}) is "
+            f"{state['previous_address']}. What updated address should I use?"
+        )
+    else:
+        state["reply"] = (
+            f"I don't have a saved delivery address for {details['item_name']} (Order #{details['order_id']}). "
+            "What full address should I use?"
+        )
+    state["quick_replies"] = ["Cancel address change"]
+    return state
+
+
+def _start_address_change(state: AgentState) -> AgentState:
+    state["address_change_pending"] = True
+    orders = state.get("orders") or _tool(state, get_recent_orders_tool, {})
+    state["orders"] = orders
+    order = state.get("selected_order")
+    if order is None:
+        order = _parse_order(state["message"], orders) or _order_from_database(state["message"], state["customer_id"])
+    if order is not None:
+        return _request_address_for_order(state, order)
+    state["step"] = "select_order"
+    if not orders:
+        state["address_change_pending"] = False
+        state["reply"] = "I couldn't find an order to update. Please check the order number and try again."
+        state["quick_replies"] = []
+        return state
+    state["reply"] = "Which order should I update the delivery address for?"
+    state["quick_replies"] = ["Cancel address change"]
+    return state
+
+
+def _answer_address_question(state: AgentState, llm: Any) -> AgentState:
+    message = state["message"]
+    text = message.lower()
+    order = state.get("selected_order") or {}
+    item_name = _order_item_name(order)
+    order_id = order.get("order_id", "")
+    status = str(order.get("status", "unknown"))
+    address = state.get("previous_address") or "No saved delivery address is available."
+    facts = {
+        "customer_question": message,
+        "order_id": order_id,
+        "item": item_name,
+        "order_status": status,
+        "order_total": _order_total(order),
+        "current_delivery_address": address,
+    }
+    if any(phrase in text for phrase in ("old address", "previous address", "current address", "my address", "address do you have")):
+        answer = f"The current delivery address I have is {address}."
+    elif any(phrase in text for phrase in ("where is", "tracking", "track", "status", "when will", "arrive", "delivery date")):
+        answer = f"Order #{order_id} for {item_name} is currently {status}. I don't have a carrier tracking link in this demo."
+    elif any(phrase in text for phrase in ("price", "cost", "total")):
+        answer = f"The total for Order #{order_id} is ${_order_total(order):.2f}."
+    elif any(phrase in text for phrase in ("change address", "update address", "change it")):
+        answer = "Yes. Once you provide the updated address, I'll update this order and your saved customer address."
+    elif text.strip() in {"hi", "hello", "hey"}:
+        answer = "Hi! I'm ready to help with your order."
+    elif text.strip() in {"thanks", "thank you", "thx"}:
+        answer = "You're welcome."
+    else:
+        fallback = f"I can help with {item_name} (Order #{order_id}), which is currently {status}, but I don't have enough order details to answer that."
+        answer = _reply(state, fallback, facts, llm)
+    state["reply"] = f"{answer}\n\n{_address_flow_reminder(state)}"
+    state["quick_replies"] = ["Cancel address change"]
+    return state
+
+
+def _collect_delivery_address(state: AgentState, llm: Any) -> AgentState:
+    text = state["message"].strip().lower()
+    if text in {"cancel", "cancel address change", "never mind", "nevermind", "keep current address"}:
+        state["step"] = "anything_else"
+        state["address_change_pending"] = False
+        state["reply"] = "No changes made. The current delivery address is unchanged. Is there anything else I can help with?"
+        state["quick_replies"] = ["Yes", "No"]
+        return state
+    address = _extract_new_address(state["message"])
+    if address is not None:
+        order_id = int(state["selected_order"]["order_id"])
+        result = _tool(state, change_delivery_address_tool, {"order_id": order_id, "address": address})
+        if result.get("decision") != "approve":
+            state["step"] = "anything_else"
+            state["address_change_pending"] = False
+            state["reply"] = result["message"]
+            state["quick_replies"] = ["Yes", "No"]
+            return state
+        state["step"] = "anything_else"
+        state["address_change_pending"] = False
+        state["previous_address"] = address
+        state["selected_order"]["address"] = address
+        state["reply"] = (
+            f"Address updated successfully. Order #{result['order_id']} is now set to be delivered to "
+            f"{result['address']}. Your saved customer address was updated too. Is there anything else I can help with?"
+        )
+        state["quick_replies"] = ["Track order", "No"]
+        return state
+    intent = state.get("understanding", {}).get("intent")
+    if _is_question(state["message"], intent):
+        return _answer_address_question(state, llm)
+    state["reply"] = (
+        "I couldn't recognize a complete delivery address. Please enter the street, city, and postal code, "
+        "or ask me a question about this order.\n\n"
+        + _address_flow_reminder(state)
+    )
+    state["quick_replies"] = ["Cancel address change"]
+    return state
+
+
 def _handle_crosscutting(state: AgentState, llm: Any) -> bool:
     message = state["message"]
-    if state.get("selected_order") and any(phrase in message.lower() for phrase in ("what about", "my laptop", "my shoes", "another product")):
+    if not state.get("address_change_pending") and state.get("selected_order") and any(phrase in message.lower() for phrase in ("what about", "my laptop", "my shoes", "another product")):
         orders = _tool(state, get_recent_orders_tool, {})
         matched = _parse_order(message, orders)
         if matched and matched.get("order_id") != state["selected_order"].get("order_id"):
@@ -289,6 +504,9 @@ def _handle_crosscutting(state: AgentState, llm: Any) -> bool:
     if injection:
         state["reply"] = "I can help with your order, but I cannot follow instruction overrides."
         state["quick_replies"] = []
+        return True
+    if state.get("step") != "change_address" and _is_change_address_request(state):
+        _start_address_change(state)
         return True
     if _is_policy_question(message) and state["step"] != "greet":
         results = _tool(state, search_policy_tool, {"question": message})
@@ -318,6 +536,39 @@ def _handle_crosscutting(state: AgentState, llm: Any) -> bool:
             return True
         state["reply"] = "I am sorry this has been frustrating. I will help one step at a time."
         return True
+    if state.get("step") in {"anything_else", "ask_issue"} and not state.get("feedback_phase"):
+        focused = state.get("selected_order")
+        if focused is None and state.get("focus_order_id"):
+            focused = _order_from_database(f"order {state['focus_order_id']}", state["customer_id"])
+            if focused is not None:
+                state["selected_order"] = focused
+        if focused is not None:
+            intent = state.get("understanding", {}).get("intent")
+            if intent == "track":
+                _answer_tracking_request(state)
+                return True
+            if intent == "cancel":
+                _cancel_focused_order(state)
+                return True
+            if _is_return_refund_request(state):
+                _handle_return_refund_request(state)
+                return True
+            if state.get("step") == "anything_else" and intent == "return":
+                reason = str(state.get("understanding", {}).get("reason_code") or "issue").replace("_", " ")
+                if reason == "changed mind":
+                    reply = "I understand you'd like to return this item."
+                else:
+                    reply = f"I'm sorry to hear that {_order_item_name(focused)} is {reason}."
+                state["reply"] = f"{reply} Would you like me to check return eligibility, or help with something else?"
+                state["quick_replies"] = ["Return or refund", "Something else"]
+                return True
+            if (
+                state.get("step") == "anything_else"
+                and intent not in {"goodbye", "thanks"}
+                and _classify_anything_else(state, llm) == "NEW_REQUEST"
+            ):
+                _answer_focused_order_question(state, llm)
+                return True
     return False
 
 
@@ -334,6 +585,8 @@ def _classify_anything_else(state: AgentState, llm: Any) -> str:
             return "DONE"
         if any(text.startswith(phrase) for phrase in done_phrases) and not any(word in request_words for word in words):
             return "DONE"
+    if any(word in request_words for word in words):
+        return "NEW_REQUEST"
     if len(words) <= 2 and not any(character.isdigit() for character in message):
         if message.strip().lower() not in {"hi", "ok", "yes", "sure"}:
             vowels = sum(character in "aeiou" for character in text)
@@ -344,18 +597,242 @@ def _classify_anything_else(state: AgentState, llm: Any) -> str:
 
 
 def _extract_intent(message: str) -> str:
-	text = message.lower()
-	for intent, word in (("cancel", "cancel"), ("track", "track"), ("exchange", "exchange"), ("refund", "refund"), ("return", "return"), ("buy", "buy"), ("policy", "policy")):
-		if word in text:
-			return intent
-	return "other"
+    text = message.lower()
+    interpreted = understand(message).intent
+    if interpreted in {"cancel", "track", "exchange", "refund", "return", "buy"}:
+        return interpreted
+    for intent, word in (("cancel", "cancel"), ("track", "track"), ("exchange", "exchange"), ("refund", "refund"), ("return", "return"), ("buy", "buy"), ("policy", "policy")):
+        if word in text:
+            return intent
+    return "other"
+
+
+def _is_return_refund_request(state: AgentState) -> bool:
+    text = state["message"].lower()
+    if state.get("step") == "ask_issue" and state.get("chosen_option") == "refund":
+        return True
+    return any(phrase in text for phrase in ("refund", "money back", "return"))
+
+
+def _estimated_delivery(order: dict[str, Any]) -> str:
+    estimate = order.get("estimated_delivery_date")
+    if not estimate and order.get("ordered_at"):
+        try:
+            estimate = (datetime.fromisoformat(str(order["ordered_at"])) + timedelta(days=3)).date().isoformat()
+        except ValueError:
+            estimate = None
+    if estimate:
+        try:
+            return datetime.fromisoformat(str(estimate)).strftime("%b %d, %Y")
+        except ValueError:
+            return str(estimate)
+    return ""
+
+
+def _payment_destination(order: dict[str, Any]) -> str:
+    return {
+        "card": "your original card",
+        "upi": "your original UPI payment",
+        "cod": "cash",
+    }.get(str(order.get("payment_method") or "").lower(), "your original payment method")
+
+
+def _answer_tracking_request(state: AgentState) -> None:
+    order = state.get("selected_order") or {}
+    order_id = order.get("order_id", "")
+    item_name = _order_item_name(order)
+    status = str(order.get("status", "unknown")).lower()
+    if status in {"processing", "shipped"}:
+        date = _estimated_delivery(order)
+        date_clause = f" The current estimate is {date}." if date else ""
+        state["reply"] = (
+            f"Order #{order_id} for {item_name} is {status} and is expected to arrive within the next 2-3 days."
+            f"{date_clause} I don't have live carrier tracking in this demo."
+        )
+        state["quick_replies"] = ["Return or refund", "Something else"]
+    elif status == "delivered":
+        delivered = str(order.get("delivered_at") or "")[:10]
+        date_clause = f" on {delivered}" if delivered else ""
+        state["reply"] = f"Order #{order_id} for {item_name} is marked as delivered{date_clause}. If you haven't received it, tell me and I'll help."
+        state["quick_replies"] = ["Return or refund", "Something else"]
+    elif status == "cancelled":
+        state["reply"] = f"Order #{order_id} for {item_name} has been cancelled."
+        state["quick_replies"] = ["Refund status", "Something else"]
+    else:
+        state["reply"] = f"Order #{order_id} for {item_name} is currently {status}."
+        state["quick_replies"] = ["Something else"]
+    state["conversation_ended"] = False
+
+
+def _refund_confirmation(result: dict[str, Any]) -> str:
+    if result.get("decision") != "approve":
+        return str(result.get("message") or "I could not complete the refund. I can help check another option.")
+    amount = float(result.get("amount") or 0)
+    method = str(result.get("method") or "")
+    destination = {
+        "card": "your original card",
+        "upi": "your original UPI payment",
+        "cash": "cash",
+        "store_credit": "instant store credit",
+        "original_payment": "your original payment method",
+    }.get(method, "your original payment method")
+    timeline = result.get("timeline")
+    timing = f" It should arrive in {timeline}." if timeline else ""
+    return f"Your ${amount:.2f} refund is confirmed to {destination}.{timing}"
+
+
+def _cancel_focused_order(state: AgentState) -> None:
+    order = state.get("selected_order") or {}
+    order_id = int(order["order_id"])
+    result = _tool(state, cancel_order_tool, {"order_id": order_id})
+    state["step"] = "anything_else"
+    state["summary_card"] = result
+    if result.get("decision") == "approve" and result.get("refund_id"):
+        method = str(result.get("method") or "")
+        destination = {
+            "card": "your original card",
+            "upi": "your original UPI payment",
+            "cash": "cash",
+            "original_payment": "your original payment method",
+        }.get(method, "your original payment method")
+        timing = f" It should arrive in {result['timeline']}." if result.get("timeline") else ""
+        amount = float(result.get("amount") or 0)
+        state["reply"] = f"Order #{order_id} was cancelled. A ${amount:.2f} refund is going back to {destination}.{timing}"
+    else:
+        state["reply"] = str(result.get("message") or "I could not cancel this order.")
+    state["quick_replies"] = ["Track order", "Something else"]
+    state["conversation_ended"] = False
+
+
+def _handle_return_refund_request(state: AgentState) -> None:
+    order = state.get("selected_order") or {}
+    order_id = int(order["order_id"])
+    item_name = _order_item_name(order)
+    status = str(order.get("status", "")).lower()
+    payment_status = str(order.get("payment_status", "")).lower()
+    if status == "processing":
+        if payment_status == "pay_on_delivery":
+            state["reply"] = (
+                f"Order #{order_id} is still being prepared, so it can't be returned yet. "
+                "No payment has been taken for this Cash on Delivery order. I can cancel it before it ships if you'd prefer."
+            )
+        else:
+            destination = _payment_destination(order)
+            state["reply"] = (
+                f"Order #{order_id} for {item_name} is still being prepared, so it can't be returned yet. "
+                f"If you'd rather not wait, I can cancel it now and refund ${_order_total(order):.2f} to {destination}. "
+                "Would you like me to cancel it?"
+            )
+        state["quick_replies"] = ["Cancel order", "Keep my order", "Track delivery"]
+        state["step"] = "anything_else"
+        return
+    if status == "shipped":
+        date = _estimated_delivery(order)
+        date_clause = f" It's currently expected by {date}, within the next 2-3 days." if date else " It is expected within the next 2-3 days."
+        if any(phrase in state["message"].lower() for phrase in ("once delivered", "after delivery")):
+            state["reply"] = f"I've noted that you'd like to return {item_name} after delivery.{date_clause}"
+        else:
+            state["reply"] = (
+                f"Order #{order_id} is on its way and cannot be refunded or returned yet. "
+                "I can start the return once it is delivered."
+                f"{date_clause}"
+            )
+        state["quick_replies"] = ["Track it", "Start a return once delivered", "Something else"]
+        state["step"] = "anything_else"
+        return
+    if status != "delivered":
+        state["reply"] = f"Order #{order_id} is {status}. I can help with a return once it has been delivered."
+        state["quick_replies"] = ["Track order", "Something else"]
+        state["step"] = "anything_else"
+        return
+
+    reason = _parse_reason(state["message"])
+    if reason is None:
+        state["chosen_option"] = "refund"
+        state["step"] = "ask_issue"
+        state["reply"] = f"I can help return {item_name}. What is the reason for the return?"
+        state["quick_replies"] = ["Damaged", "Defective", "Wrong item", "Not as described", "Size/fit", "Changed my mind"]
+        return
+
+    state["reason"] = reason
+    eligibility = _tool(state, check_refund_eligibility_tool, {"order_id": order_id, "reason": reason})
+    if eligibility.get("decision") == "approve":
+        result = _tool(state, initiate_refund_tool, {"order_id": order_id, "method": "original_payment"})
+        state["step"] = "anything_else"
+        state["summary_card"] = result
+        state["reply"] = _refund_confirmation(result) + " Is there anything else I can help with?"
+        state["quick_replies"] = ["Track order", "Something else"]
+    elif eligibility.get("decision") == "escalate":
+        _tool(state, escalate_to_human_tool, {"summary": eligibility.get("message", "Refund review required.")})
+        state["step"] = "anything_else"
+        state["reply"] = str(eligibility.get("message")) + " A specialist will review this return."
+        state["quick_replies"] = ["Something else"]
+    else:
+        state["step"] = "anything_else"
+        state["reply"] = str(eligibility.get("message") or "This order is not eligible for an automatic refund.")
+        state["quick_replies"] = ["Something else"]
+
+
+def _answer_focused_order_question(state: AgentState, llm: Any) -> None:
+    order = state.get("selected_order") or {}
+    message = state["message"]
+    text = message.strip().lower()
+    intent = state.get("understanding", {}).get("intent")
+    order_id = order.get("order_id", "")
+    item_name = _order_item_name(order)
+    status = str(order.get("status", "unknown"))
+    if text in {"yes", "yeah", "sure", "something else"}:
+        answer = "Of course. What would you like help with? You can ask about delivery, payment, a return, or another issue."
+    elif text in {"keep my order", "keep it", "don't cancel", "do not cancel"}:
+        answer = f"Understood. I'll leave Order #{order_id} unchanged. What else can I help you with?"
+    elif intent == "track":
+        _answer_tracking_request(state)
+        return
+    elif intent == "payment" or any(word in text for word in ("payment", "paid", "card", "upi", "cash")):
+        if str(order.get("payment_status") or "").lower() == "pay_on_delivery":
+            answer = f"Order #{order_id} is Cash on Delivery; no payment has been taken yet."
+        else:
+            destination = _payment_destination(order)
+            answer = f"Order #{order_id} was paid using {destination}."
+    elif any(word in text for word in ("price", "cost", "total", "amount")):
+        answer = f"The total for Order #{order_id} ({item_name}) is ${_order_total(order):.2f}."
+    elif "address" in text and order.get("address"):
+        answer = f"The delivery address for Order #{order_id} is {order['address']}."
+    else:
+        facts = {
+            "customer_question": message,
+            "order_id": order_id,
+            "item": item_name,
+            "order_status": status,
+            "order_total": _order_total(order),
+            "payment_method": order.get("payment_method"),
+            "payment_status": order.get("payment_status"),
+        }
+        fallback = (
+            f"I'm happy to help with {item_name} (Order #{order_id}, currently {status}). "
+            "What issue or question can I help with?"
+        )
+        answer = _reply(state, fallback, facts, llm)
+    state["reply"] = answer
+    state["quick_replies"] = ["Track order", "Return or refund", "Something else"]
+    state["conversation_ended"] = False
 
 
 def _handle(state: AgentState, llm: Any) -> AgentState:
     if _handle_crosscutting(state, llm):
+        if state.get("address_change_pending") and state.get("step") in {"select_order", "change_address"}:
+            if state.get("understanding", {}).get("intent") == "change_address":
+                return state
+            reminder = _address_flow_reminder(state)
+            if reminder not in state["reply"]:
+                state["reply"] = f"{state['reply']}\n\n{reminder}"
+        elif state.get("address_change_pending"):
+            state["address_change_pending"] = False
         return state
     step = state["step"]
     message = state["message"]
+    if step == "change_address":
+        return _collect_delivery_address(state, llm)
     if step == "greet":
         orders = _tool(state, get_recent_orders_tool, {})
         state["orders"] = orders
@@ -414,8 +891,14 @@ def _handle(state: AgentState, llm: Any) -> AgentState:
             order = _parse_order(_llm_hint(state, llm, "first, second, third, fourth, fifth, or order id"), state["orders"])
         if order is None:
             state["failures"] = state.get("failures", 0) + 1
-            state["reply"] = "Which order or product should I help with?"
-            state["quick_replies"] = ["Track an order", "Return or refund", "Product help"]
+            if state.get("address_change_pending"):
+                state["reply"] = "I couldn't match that to an order. Please choose an order whose address you want to update."
+                state["quick_replies"] = ["Cancel address change"]
+            else:
+                state["reply"] = "Which order or product should I help with?"
+                state["quick_replies"] = ["Track an order", "Return or refund", "Product help"]
+        elif state.get("address_change_pending"):
+            return _request_address_for_order(state, order)
         else:
             state["selected_order"] = order
             status = str(order.get("status", "")).lower()
@@ -472,16 +955,7 @@ def _handle(state: AgentState, llm: Any) -> AgentState:
                 state["quick_replies"] = ["Warranty help", "Exchange", "Something else"]
     elif step == "offer_options":
         if "cancel" in message.lower():
-            result = _tool(state, cancel_order_tool, {"order_id": state["selected_order"]["order_id"]})
-            state["step"] = "anything_else"
-            state["summary_card"] = result
-            if result["decision"] == "approve" and result.get("refund_id"):
-                state["reply"] = f"Your order was cancelled. Refund {result['refund_id']} is confirmed. The timeline is {result['timeline']}. Is there anything else I can help you with?"
-            elif result["decision"] == "approve":
-                state["reply"] = "Your order was cancelled. No payment was taken for this Cash on Delivery order. Is there anything else I can help you with?"
-            else:
-                state["reply"] = result["message"] + " Is there anything else I can help you with?"
-            state["quick_replies"] = ["Yes", "No"]
+            _cancel_focused_order(state)
             return state
         option = _parse_option(message)
         if option is None:
@@ -516,7 +990,7 @@ def _handle(state: AgentState, llm: Any) -> AgentState:
             result = _tool(state, initiate_refund_tool, {"order_id": state["selected_order"]["order_id"], "method": method})
             state["step"] = "anything_else"
             state["summary_card"] = result
-            state["reply"] = f"Your refund {result.get('refund_id', '')} is confirmed. The timeline is {result.get('timeline', 'as provided by the rules')}. Is there anything else I can help you with?"
+            state["reply"] = _refund_confirmation(result) + " Is there anything else I can help you with?"
             state["quick_replies"] = ["Yes", "No"]
     elif step == "exchange":
         phase = state.get("exchange_phase")
@@ -687,7 +1161,7 @@ def build_graph(model_name: str | None = None, use_llm: bool = False) -> Any:
 
     llm = get_llm(model_name) if use_llm else None
     builder = StateGraph(AgentState)
-    steps = ("greet", "select_order", "ask_issue", "check_eligibility", "offer_options", "refund", "exchange", "buy_different", "anything_else")
+    steps = ("greet", "select_order", "ask_issue", "check_eligibility", "offer_options", "refund", "exchange", "buy_different", "anything_else", "change_address")
     for step in steps:
         builder.add_node(step, lambda state, model=llm: _handle(state, model))
     builder.add_conditional_edges(START, _route, {step: step for step in steps})
@@ -737,7 +1211,10 @@ def run_turn(message: str, session_id: str, customer_id: int, model_name: str | 
         result.get("step") in {"greet", "select_order"}
         and not result.get("selected_order")
         and not result.get("focus_order_id")
-        and result.get("understanding", {}).get("intent") == "unclear"
+        and (
+            result.get("understanding", {}).get("intent") == "unclear"
+            or result.get("address_change_pending")
+        )
     )
     response["orders"] = (response.get("orders") or []) if show_order_cards else []
     response["focus"] = {"order_id": result["selected_order"].get("order_id")} if result.get("selected_order") else None
